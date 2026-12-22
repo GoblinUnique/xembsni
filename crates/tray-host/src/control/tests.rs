@@ -220,3 +220,18 @@ fn scroll_steps_scales_standard_wheel_delta() {
     assert_eq!(scroll_steps(360), 3);
     assert_eq!(scroll_steps(2400), 10);
 }
+
+#[test]
+fn wineprefix_and_explorer_cmdline_helpers() {
+    let env = b"FOO=bar\0WINEPREFIX=/home/yao/.local/share/bottles/bottles/APP/\0BAZ=1\0";
+    assert_eq!(
+        parse_wineprefix_from_environ(env).as_deref(),
+        Some("/home/yao/.local/share/bottles/bottles/APP")
+    );
+    assert_eq!(parse_wineprefix_from_environ(b"WINEPREFIX=\0"), None);
+    assert_eq!(parse_wineprefix_from_environ(b"HOME=/home/yao\0"), None);
+
+    assert!(is_explorer_cmdline(b"C:\\windows\\system32\\explorer.exe\0/desktop\0"));
+    assert!(is_explorer_cmdline(b"/usr/bin/Explorer.EXE\0"));
+    assert!(!is_explorer_cmdline(b"C:\\Program Files (x86)\\NetEase\\CloudMusic\\cloudmusic.exe\0"));
+}

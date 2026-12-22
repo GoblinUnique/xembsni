@@ -5,13 +5,16 @@
 //! are delivered as synthetic `ButtonPress`/`ButtonRelease` events sent
 //! to the listening icon widget. Pointer warping for menu placement is best-effort.
 
+use std::path::Path;
 use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use tracing::debug;
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::{
     AtomEnum, ButtonPressEvent, ClientMessageEvent, ConfigureWindowAux, ConnectionExt as _,
-    EventMask,
+    EventMask, MapState, StackMode,
 };
 use x11rb::rust_connection::RustConnection;
 
@@ -32,6 +35,9 @@ const WS_CHILD: u32 = 0x4000_0000;
 const WS_VISIBLE: u32 = 0x1000_0000;
 /// Standard SNI/Qt scroll wheel notch in 1/8th-degree units (15° = 120).
 const SCROLL_WHEEL_STEP: u32 = 120;
+/// Grace period to let Wine map its own window before falling back to `MapWindow`.
+const ACTIVATE_MAP_TIMEOUT: Duration = Duration::from_millis(120);
+const ACTIVATE_POLL_INTERVAL: Duration = Duration::from_millis(20);
 /// Internal Wine helper windows that should never be treated as app main windows.
 const WINE_HELPERS: [&str; 2] = ["Default IME", "MSCTFIME UI"];
 
@@ -74,6 +80,7 @@ pub struct TrayControl {
     workarea_atom: u32,
     current_desktop_atom: u32,
     active_window_atom: u32,
+    wm_state_atom: u32,
     wm_pid_atom: u32,
     wine_hwnd_style_atom: u32,
     window_type_atom: u32,
@@ -105,6 +112,7 @@ impl TrayControl {
             .intern_atom(false, b"_NET_ACTIVE_WINDOW")?
             .reply()?
             .atom;
+        let wm_state_atom = conn.intern_atom(false, b"WM_STATE")?.reply()?.atom;
         let wm_pid_atom = conn.intern_atom(false, b"_NET_WM_PID")?.reply()?.atom;
         let wine_hwnd_style_atom = conn
             .intern_atom(false, b"_WINE_HWND_STYLE")?
@@ -134,6 +142,7 @@ impl TrayControl {
             workarea_atom,
             current_desktop_atom,
             active_window_atom,
+            wm_state_atom,
             wm_pid_atom,
             wine_hwnd_style_atom,
             window_type_atom,
@@ -154,14 +163,27 @@ impl TrayControl {
     /// coordinates of the interaction (where a resulting menu should appear).
     ///
     /// For Wine/Proton apps minimized to the tray or sitting behind another
-    /// window, a synthetic click alone may fail to raise the main window under
-    /// Wayland/XWayland focus policies. If the app has a Wine main window that
-    /// is not currently active, also send `_NET_ACTIVE_WINDOW` after the click.
+    /// window, a synthetic click alone may fail to map or raise the main window
+    /// under Wayland/XWayland (for example when Wine leaves `WS_VISIBLE` and
+    /// `WM_STATE=Normal` set while the X11 window stays `Unmapped`).
     pub fn activate(&self, icon: IconId, x: i32, y: i32) -> Result<()> {
-        let wine_target = self.inactive_wine_main_window(icon);
+        let before = self.wine_main_window(icon).and_then(|win| {
+            let was_mapped = self.is_mapped(win)?;
+            let was_active = win == self.active_window();
+            Some((win, was_mapped, was_active))
+        });
+
         self.click(icon, BUTTON_LEFT, x, y)?;
-        if let Some(win) = wine_target {
-            self.request_activate(win);
+
+        if let Some((win, was_mapped, was_active)) = before {
+            if !was_mapped {
+                self.ensure_wine_window_shown(win);
+            } else if !was_active
+                && self.is_mapped(win) == Some(true)
+                && self.active_window() != win
+            {
+                self.request_activate(win);
+            }
         }
         Ok(())
     }
@@ -520,18 +542,8 @@ impl TrayControl {
         None
     }
 
-    /// Return the app's main Wine window if it is not currently active.
-    ///
-    /// Returns `None` for non-Wine apps or when the Wine main window is already
-    /// focused (so clicking to minimize/toggle still works normally).
-    fn inactive_wine_main_window(&self, icon: IconId) -> Option<u32> {
-        let icon_pid = self.read_cardinal(icon, self.wm_pid_atom);
-        let mask = self.conn.setup().resource_id_mask;
-        let client_bits = icon & !mask;
-        let icon_is_wine = self.is_wine_window(icon);
-
-        let active = self
-            .conn
+    fn active_window(&self) -> u32 {
+        self.conn
             .get_property(
                 false,
                 self.root,
@@ -543,10 +555,57 @@ impl TrayControl {
             .ok()
             .and_then(|c| c.reply().ok())
             .and_then(|r| r.value32().and_then(|mut v| v.next()))
-            .unwrap_or(x11rb::NONE);
+            .unwrap_or(x11rb::NONE)
+    }
+
+    fn is_mapped(&self, win: u32) -> Option<bool> {
+        let attrs = self.conn.get_window_attributes(win).ok()?.reply().ok()?;
+        Some(attrs.map_state != MapState::UNMAPPED)
+    }
+
+    fn has_wm_state(&self, win: u32) -> bool {
+        self.conn
+            .get_property(
+                false,
+                win,
+                self.wm_state_atom,
+                self.wm_state_atom,
+                0,
+                2,
+            )
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .map(|r| !r.value.is_empty())
+            .unwrap_or(false)
+    }
+
+    fn is_ws_visible(&self, win: u32) -> bool {
+        self.read_cardinal(win, self.wine_hwnd_style_atom)
+            .map(|s| s & WS_VISIBLE != 0)
+            .unwrap_or(false)
+    }
+
+    /// Return the app's main Wine window (if any).
+    ///
+    /// Bottles/Wine tray icons are commonly owned by `explorer.exe`, whose X11
+    /// client id and PID differ from the app's main window. When the icon
+    /// belongs to `explorer.exe`, also match non-explorer Wine windows sharing
+    /// the same `WINEPREFIX`.
+    fn wine_main_window(&self, icon: IconId) -> Option<u32> {
+        let icon_pid = self.read_cardinal(icon, self.wm_pid_atom);
+        let icon_is_explorer = icon_pid.is_some_and(is_wine_explorer_pid);
+        let icon_prefix = if icon_is_explorer {
+            icon_pid.and_then(read_proc_wineprefix)
+        } else {
+            None
+        };
+
+        let mask = self.conn.setup().resource_id_mask;
+        let client_bits = icon & !mask;
+        let icon_is_wine = self.is_wine_window(icon);
 
         let tree = self.conn.query_tree(self.root).ok()?.reply().ok()?;
-        let mut best: Option<(bool, u64, u32)> = None;
+        let mut best: Option<((bool, bool, u64), u32)> = None;
         let mut saw_wine = icon_is_wine;
 
         for &win in &tree.children {
@@ -554,8 +613,14 @@ impl TrayControl {
                 continue;
             }
             let same_client = (win & !mask) == client_bits;
-            let same_pid = icon_pid.is_some() && self.read_cardinal(win, self.wm_pid_atom) == icon_pid;
-            if !same_client && !same_pid {
+            let win_pid = self.read_cardinal(win, self.wm_pid_atom);
+            let same_pid = icon_pid.is_some() && win_pid == icon_pid;
+            let same_prefix = icon_prefix.is_some()
+                && win_pid.is_some_and(|pid| {
+                    !is_wine_explorer_pid(pid)
+                        && read_proc_wineprefix(pid).as_deref() == icon_prefix.as_deref()
+                });
+            if !same_client && !same_pid && !same_prefix {
                 continue;
             }
             let win_is_wine = self.is_wine_window(win);
@@ -584,22 +649,47 @@ impl TrayControl {
             if geo.width < 120 || geo.height < 80 {
                 continue;
             }
-            let visible = style.map(|s| s & WS_VISIBLE != 0).unwrap_or(true);
+            let wm_state = self.has_wm_state(win);
+            let visible = style.map(|s| s & WS_VISIBLE != 0).unwrap_or(false);
             let area = u64::from(geo.width) * u64::from(geo.height);
-            let better = match best {
-                Some((bv, ba, _)) => (visible, area) > (bv, ba),
-                None => true,
-            };
-            if better {
-                best = Some((visible, area, win));
+            let score = (wm_state, visible, area);
+            if best.is_none_or(|(best_score, _)| score > best_score) {
+                best = Some((score, win));
             }
         }
 
         if !saw_wine {
             return None;
         }
-        let (_, _, target) = best?;
-        (target != active).then_some(target)
+        best.map(|(_, win)| win)
+    }
+
+    /// Wait briefly for Wine to map `win` on its own; if it remains unmapped
+    /// while `WS_VISIBLE` is set, map/raise it and request activation.
+    fn ensure_wine_window_shown(&self, win: u32) {
+        let deadline = Instant::now() + ACTIVATE_MAP_TIMEOUT;
+        while Instant::now() < deadline {
+            if self.is_mapped(win) == Some(true) {
+                if self.active_window() != win {
+                    self.request_activate(win);
+                }
+                return;
+            }
+            thread::sleep(ACTIVATE_POLL_INTERVAL);
+        }
+
+        if self.is_mapped(win) == Some(false) && self.is_ws_visible(win) {
+            let _ = self.conn.map_window(win);
+            let _ = self
+                .conn
+                .configure_window(win, &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE));
+            let _ = self.conn.flush();
+            debug!(
+                window = format_args!("{win:#010x}"),
+                "mapped stuck Wine window after tray activate"
+            );
+            self.request_activate(win);
+        }
     }
 
     /// Ask the window manager to raise and focus `win` (source = pager/taskbar).
@@ -615,6 +705,41 @@ impl TrayControl {
         let _ = self.conn.flush();
         debug!(window = format_args!("{win:#010x}"), "requested _NET_ACTIVE_WINDOW");
     }
+}
+
+fn parse_wineprefix_from_environ(bytes: &[u8]) -> Option<String> {
+    bytes.split(|&b| b == 0).find_map(|entry| {
+        let value = entry.strip_prefix(b"WINEPREFIX=")?;
+        let s = std::str::from_utf8(value).ok()?.trim_end_matches('/');
+        (!s.is_empty()).then(|| s.to_owned())
+    })
+}
+
+fn read_proc_wineprefix(pid: u32) -> Option<String> {
+    let bytes = std::fs::read(format!("/proc/{pid}/environ")).ok()?;
+    parse_wineprefix_from_environ(&bytes)
+}
+
+fn is_explorer_cmdline(bytes: &[u8]) -> bool {
+    let Some(first) = bytes.split(|&b| b == 0).find(|part| !part.is_empty()) else {
+        return false;
+    };
+    let s = String::from_utf8_lossy(first);
+    let base = s
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(s.as_ref())
+        .trim();
+    Path::new(base)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("explorer.exe"))
+}
+
+fn is_wine_explorer_pid(pid: u32) -> bool {
+    std::fs::read(format!("/proc/{pid}/cmdline"))
+        .ok()
+        .is_some_and(|bytes| is_explorer_cmdline(&bytes))
 }
 
 /// Convert an SNI scroll `delta` to discrete X11 wheel clicks.
