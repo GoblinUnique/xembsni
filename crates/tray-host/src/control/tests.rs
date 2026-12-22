@@ -209,3 +209,14 @@ fn work_area_tracks_current_desktop_and_handles_invalid_properties() -> Result<(
     assert_eq!(control.work_area(), (0, 0, 1000, 700));
     Ok(())
 }
+
+#[test]
+fn scroll_steps_scales_standard_wheel_delta() {
+    assert_eq!(scroll_steps(0), 0);
+    assert_eq!(scroll_steps(1), 1);
+    assert_eq!(scroll_steps(-2), 2);
+    assert_eq!(scroll_steps(120), 1);
+    assert_eq!(scroll_steps(-120), 1);
+    assert_eq!(scroll_steps(360), 3);
+    assert_eq!(scroll_steps(2400), 10);
+}

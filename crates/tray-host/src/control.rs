@@ -10,7 +10,8 @@ use std::sync::Arc;
 use tracing::debug;
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::{
-    AtomEnum, ButtonPressEvent, ConfigureWindowAux, ConnectionExt as _, EventMask,
+    AtomEnum, ButtonPressEvent, ClientMessageEvent, ConfigureWindowAux, ConnectionExt as _,
+    EventMask,
 };
 use x11rb::rust_connection::RustConnection;
 
@@ -24,6 +25,15 @@ const BUTTON_SCROLL_UP: u8 = 4;
 const BUTTON_SCROLL_DOWN: u8 = 5;
 const BUTTON_SCROLL_LEFT: u8 = 6;
 const BUTTON_SCROLL_RIGHT: u8 = 7;
+
+/// Win32 window style flag for child windows (never a top-level main window).
+const WS_CHILD: u32 = 0x4000_0000;
+/// Win32 window style flag for visible windows.
+const WS_VISIBLE: u32 = 0x1000_0000;
+/// Standard SNI/Qt scroll wheel notch in 1/8th-degree units (15° = 120).
+const SCROLL_WHEEL_STEP: u32 = 120;
+/// Internal Wine helper windows that should never be treated as app main windows.
+const WINE_HELPERS: [&str; 2] = ["Default IME", "MSCTFIME UI"];
 
 /// Where to put an app's menu when the SNI host sends no interaction
 /// coordinates (Quickshell's `Activate(0, 0)`, for one): the icon is parked in
@@ -63,6 +73,13 @@ pub struct TrayControl {
     /// (Hyprland's Xwayland does, with the bar's strip excluded).
     workarea_atom: u32,
     current_desktop_atom: u32,
+    active_window_atom: u32,
+    wm_pid_atom: u32,
+    wine_hwnd_style_atom: u32,
+    window_type_atom: u32,
+    popup_types: [u32; 3],
+    net_wm_name_atom: u32,
+    utf8_string_atom: u32,
     menu_anchor: MenuAnchor,
 }
 
@@ -84,12 +101,45 @@ impl TrayControl {
             .intern_atom(false, b"_NET_CURRENT_DESKTOP")?
             .reply()?
             .atom;
+        let active_window_atom = conn
+            .intern_atom(false, b"_NET_ACTIVE_WINDOW")?
+            .reply()?
+            .atom;
+        let wm_pid_atom = conn.intern_atom(false, b"_NET_WM_PID")?.reply()?.atom;
+        let wine_hwnd_style_atom = conn
+            .intern_atom(false, b"_WINE_HWND_STYLE")?
+            .reply()?
+            .atom;
+        let window_type_atom = conn
+            .intern_atom(false, b"_NET_WM_WINDOW_TYPE")?
+            .reply()?
+            .atom;
+        let popup_types = [
+            conn.intern_atom(false, b"_NET_WM_WINDOW_TYPE_POPUP_MENU")?
+                .reply()?
+                .atom,
+            conn.intern_atom(false, b"_NET_WM_WINDOW_TYPE_TOOLTIP")?
+                .reply()?
+                .atom,
+            conn.intern_atom(false, b"_NET_WM_WINDOW_TYPE_COMBO")?
+                .reply()?
+                .atom,
+        ];
+        let net_wm_name_atom = conn.intern_atom(false, b"_NET_WM_NAME")?.reply()?.atom;
+        let utf8_string_atom = conn.intern_atom(false, b"UTF8_STRING")?.reply()?.atom;
         Ok(Self {
             conn: Arc::new(conn),
             root,
             screen_size,
             workarea_atom,
             current_desktop_atom,
+            active_window_atom,
+            wm_pid_atom,
+            wine_hwnd_style_atom,
+            window_type_atom,
+            popup_types,
+            net_wm_name_atom,
+            utf8_string_atom,
             menu_anchor: MenuAnchor::default(),
         })
     }
@@ -102,8 +152,18 @@ impl TrayControl {
 
     /// Primary action (left click). `x`/`y` are the host-provided root
     /// coordinates of the interaction (where a resulting menu should appear).
+    ///
+    /// For Wine/Proton apps minimized to the tray or sitting behind another
+    /// window, a synthetic click alone may fail to raise the main window under
+    /// Wayland/XWayland focus policies. If the app has a Wine main window that
+    /// is not currently active, also send `_NET_ACTIVE_WINDOW` after the click.
     pub fn activate(&self, icon: IconId, x: i32, y: i32) -> Result<()> {
-        self.click(icon, BUTTON_LEFT, x, y)
+        let wine_target = self.inactive_wine_main_window(icon);
+        self.click(icon, BUTTON_LEFT, x, y)?;
+        if let Some(win) = wine_target {
+            self.request_activate(win);
+        }
+        Ok(())
     }
 
     /// Secondary action (middle click).
@@ -117,6 +177,9 @@ impl TrayControl {
     }
 
     /// Scroll by `delta` steps along the given axis (positive = up/right).
+    ///
+    /// Standard SNI/Qt hosts send `delta` in 1/8th-degree units (`120` = 1 wheel
+    /// notch); callers sending small unit counts (`1`, `2`, ...) are preserved.
     pub fn scroll(&self, icon: IconId, delta: i32, horizontal: bool) -> Result<()> {
         if delta == 0 {
             return Ok(());
@@ -127,7 +190,7 @@ impl TrayControl {
             (true, true) => BUTTON_SCROLL_RIGHT,
             (true, false) => BUTTON_SCROLL_LEFT,
         };
-        for _ in 0..delta.unsigned_abs().min(10) {
+        for _ in 0..scroll_steps(delta) {
             self.click(icon, button, 0, 0)?;
         }
         Ok(())
@@ -398,6 +461,169 @@ impl TrayControl {
     fn container_of(&self, icon: IconId) -> Option<u32> {
         let tree = self.conn.query_tree(icon).ok()?.reply().ok()?;
         (tree.parent != self.root && tree.parent != x11rb::NONE).then_some(tree.parent)
+    }
+
+    fn read_cardinal(&self, win: u32, atom: u32) -> Option<u32> {
+        self.conn
+            .get_property(false, win, atom, AtomEnum::CARDINAL, 0, 1)
+            .ok()?
+            .reply()
+            .ok()?
+            .value32()
+            .and_then(|mut v| v.next())
+    }
+
+    fn is_wine_window(&self, win: u32) -> bool {
+        if self.read_cardinal(win, self.wine_hwnd_style_atom).is_some() {
+            return true;
+        }
+        self.conn
+            .get_property(false, win, AtomEnum::WM_CLASS, AtomEnum::STRING, 0, 256)
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .map(|reply| {
+                reply.value.split(|&b| b == 0).any(|part| {
+                    matches!(
+                        String::from_utf8_lossy(part).to_ascii_lowercase().as_str(),
+                        "steam_proton" | "wine" | "wine64"
+                    )
+                })
+            })
+            .unwrap_or(false)
+    }
+
+    fn has_popup_type(&self, win: u32) -> bool {
+        self.conn
+            .get_property(false, win, self.window_type_atom, AtomEnum::ATOM, 0, 16)
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .and_then(|r| r.value32().map(|vals| vals.collect::<Vec<_>>()))
+            .map(|atoms| atoms.iter().any(|a| self.popup_types.contains(a)))
+            .unwrap_or(false)
+    }
+
+    fn has_title(&self, win: u32) -> Option<String> {
+        for (atom, ty) in [
+            (self.net_wm_name_atom, self.utf8_string_atom),
+            (u32::from(AtomEnum::WM_NAME), u32::from(AtomEnum::STRING)),
+        ] {
+            if let Ok(Ok(reply)) = self
+                .conn
+                .get_property(false, win, atom, ty, 0, 512)
+                .map(|c| c.reply())
+            {
+                if !reply.value.is_empty() {
+                    return Some(String::from_utf8_lossy(&reply.value).into_owned());
+                }
+            }
+        }
+        None
+    }
+
+    /// Return the app's main Wine window if it is not currently active.
+    ///
+    /// Returns `None` for non-Wine apps or when the Wine main window is already
+    /// focused (so clicking to minimize/toggle still works normally).
+    fn inactive_wine_main_window(&self, icon: IconId) -> Option<u32> {
+        let icon_pid = self.read_cardinal(icon, self.wm_pid_atom);
+        let mask = self.conn.setup().resource_id_mask;
+        let client_bits = icon & !mask;
+        let icon_is_wine = self.is_wine_window(icon);
+
+        let active = self
+            .conn
+            .get_property(
+                false,
+                self.root,
+                self.active_window_atom,
+                AtomEnum::WINDOW,
+                0,
+                1,
+            )
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .and_then(|r| r.value32().and_then(|mut v| v.next()))
+            .unwrap_or(x11rb::NONE);
+
+        let tree = self.conn.query_tree(self.root).ok()?.reply().ok()?;
+        let mut best: Option<(bool, u64, u32)> = None;
+        let mut saw_wine = icon_is_wine;
+
+        for &win in &tree.children {
+            if win == icon {
+                continue;
+            }
+            let same_client = (win & !mask) == client_bits;
+            let same_pid = icon_pid.is_some() && self.read_cardinal(win, self.wm_pid_atom) == icon_pid;
+            if !same_client && !same_pid {
+                continue;
+            }
+            let win_is_wine = self.is_wine_window(win);
+            if !saw_wine && !win_is_wine {
+                continue;
+            }
+            saw_wine |= win_is_wine;
+            if self.has_popup_type(win) {
+                continue;
+            }
+            let Some(title) = self.has_title(win) else {
+                continue;
+            };
+            if WINE_HELPERS.contains(&title.as_str()) {
+                continue;
+            }
+            let style = self.read_cardinal(win, self.wine_hwnd_style_atom);
+            if let Some(s) = style {
+                if s & WS_CHILD != 0 {
+                    continue;
+                }
+            }
+            let Ok(Ok(geo)) = self.conn.get_geometry(win).map(|c| c.reply()) else {
+                continue;
+            };
+            if geo.width < 120 || geo.height < 80 {
+                continue;
+            }
+            let visible = style.map(|s| s & WS_VISIBLE != 0).unwrap_or(true);
+            let area = u64::from(geo.width) * u64::from(geo.height);
+            let better = match best {
+                Some((bv, ba, _)) => (visible, area) > (bv, ba),
+                None => true,
+            };
+            if better {
+                best = Some((visible, area, win));
+            }
+        }
+
+        if !saw_wine {
+            return None;
+        }
+        let (_, _, target) = best?;
+        (target != active).then_some(target)
+    }
+
+    /// Ask the window manager to raise and focus `win` (source = pager/taskbar).
+    fn request_activate(&self, win: u32) {
+        let msg = ClientMessageEvent::new(
+            32,
+            win,
+            self.active_window_atom,
+            [2, x11rb::CURRENT_TIME, 0, 0, 0],
+        );
+        let mask = EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY;
+        let _ = self.conn.send_event(false, self.root, mask, msg);
+        let _ = self.conn.flush();
+        debug!(window = format_args!("{win:#010x}"), "requested _NET_ACTIVE_WINDOW");
+    }
+}
+
+/// Convert an SNI scroll `delta` to discrete X11 wheel clicks.
+fn scroll_steps(delta: i32) -> u32 {
+    let abs = delta.unsigned_abs();
+    if abs >= SCROLL_WHEEL_STEP {
+        (abs / SCROLL_WHEEL_STEP).min(10)
+    } else {
+        abs.min(10)
     }
 }
 

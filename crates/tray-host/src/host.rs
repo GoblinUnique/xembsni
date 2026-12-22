@@ -333,10 +333,41 @@ impl TrayHost {
             AtomEnum::STRING,
             b"xembsni tray container",
         )?;
+        // Defense-in-depth hints in case a compositor maps the container anyway:
+        // never request keyboard focus, and keep it out of taskbars/pagers.
+        // WM_HINTS: flags = InputHint (1), input = False (0).
+        self.conn.change_property32(
+            PropMode::REPLACE,
+            container,
+            AtomEnum::WM_HINTS,
+            AtomEnum::WM_HINTS,
+            &[1, 0, 0, 0, 0, 0, 0, 0, 0],
+        )?;
+        self.conn.change_property32(
+            PropMode::REPLACE,
+            container,
+            self.atoms._NET_WM_WINDOW_TYPE,
+            AtomEnum::ATOM,
+            &[self.atoms._NET_WM_WINDOW_TYPE_UTILITY],
+        )?;
+        self.conn.change_property32(
+            PropMode::REPLACE,
+            container,
+            self.atoms._NET_WM_STATE,
+            AtomEnum::ATOM,
+            &[
+                self.atoms._NET_WM_STATE_SKIP_TASKBAR,
+                self.atoms._NET_WM_STATE_SKIP_PAGER,
+            ],
+        )?;
 
         self.conn.reparent_window(icon, container, 0, 0)?;
+        // Use MANUAL redirection so XWayland renders the icon strictly offscreen
+        // without compositing pixels into `container`. Otherwise XWayland commits
+        // a buffer for `container`, causing compositors like Hyprland to map a
+        // visible stray window and steal keyboard focus even with no window rules.
         self.conn
-            .composite_redirect_window(icon, Redirect::AUTOMATIC)?;
+            .composite_redirect_window(icon, Redirect::MANUAL)?;
 
         let damage = self.conn.generate_id()?;
         self.conn
@@ -599,18 +630,89 @@ impl TrayHost {
 
     fn read_app_id(&self, icon: Window) -> String {
         // WM_CLASS is two NUL-separated strings: instance then class.
-        let reply =
-            self.conn
-                .get_property(false, icon, AtomEnum::WM_CLASS, AtomEnum::STRING, 0, 256);
-        if let Ok(Ok(reply)) = reply.map(|c| c.reply()) {
-            let mut parts = reply.value.split(|&b| b == 0);
-            if let Some(instance) = parts.next() {
-                if !instance.is_empty() {
-                    return String::from_utf8_lossy(instance).into_owned();
+        let instance = self
+            .conn
+            .get_property(false, icon, AtomEnum::WM_CLASS, AtomEnum::STRING, 0, 256)
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .and_then(|reply| {
+                reply
+                    .value
+                    .split(|&b| b == 0)
+                    .next()
+                    .filter(|s| !s.is_empty())
+                    .map(|s| String::from_utf8_lossy(s).into_owned())
+            });
+
+        if let Some(ref inst) = instance {
+            if !is_generic_wine_class(inst) {
+                return inst.clone();
+            }
+        }
+
+        // Wine/Proton/Bottles apps often share a generic WM_CLASS such as
+        // `steam_proton`, and their tray icon window is owned by `explorer.exe`.
+        // Resolve the real `.exe` stem from the app's own PID (falling back to
+        // a sibling same-client top-level window when the icon PID is explorer).
+        if let Some(exe) = self.read_exe_name_from_pid(icon) {
+            return exe;
+        }
+        if let Some(exe) = self.client_main_exe_name(icon) {
+            return exe;
+        }
+
+        instance.unwrap_or_else(|| format!("xembsni-{icon:08x}"))
+    }
+
+    fn read_exe_name_from_pid(&self, win: Window) -> Option<String> {
+        let pid = self
+            .conn
+            .get_property(false, win, self.atoms._NET_WM_PID, AtomEnum::CARDINAL, 0, 1)
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .and_then(|r| r.value32().and_then(|mut v| v.next()))?;
+        let cmdline = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+        for part in cmdline.split(|&b| b == 0) {
+            let s = String::from_utf8_lossy(part);
+            let lower = s.to_ascii_lowercase();
+            if lower.ends_with(".exe") {
+                let file = s.rsplit(['/', '\\']).next().unwrap_or(&s);
+                let stem = file
+                    .strip_suffix(".exe")
+                    .or_else(|| file.strip_suffix(".EXE"))
+                    .unwrap_or(file);
+                if !stem.is_empty() && !is_generic_wine_class(&format!("{stem}.exe")) {
+                    return Some(stem.to_string());
                 }
             }
         }
-        format!("xembsni-{icon:08x}")
+        None
+    }
+
+    fn client_main_exe_name(&self, icon: Window) -> Option<String> {
+        let mask = self.conn.setup().resource_id_mask;
+        let client_bits = icon & !mask;
+        let tree = self.conn.query_tree(self.root).ok()?.reply().ok()?;
+        let mut best: Option<(u64, String)> = None;
+        for &win in &tree.children {
+            if win == icon || (win & !mask) != client_bits {
+                continue;
+            }
+            let Some(exe) = self.read_exe_name_from_pid(win) else {
+                continue;
+            };
+            let area = self
+                .conn
+                .get_geometry(win)
+                .ok()
+                .and_then(|c| c.reply().ok())
+                .map(|g| g.width as u64 * g.height as u64)
+                .unwrap_or(0);
+            if best.as_ref().is_none_or(|(a, _)| area > *a) {
+                best = Some((area, exe));
+            }
+        }
+        best.map(|(_, exe)| exe)
     }
 
     /// A human title for the icon. Tray windows often have no title of their
@@ -683,6 +785,14 @@ impl TrayHost {
         }
         best.map(|(_, title)| title)
     }
+}
+
+/// Generic wrapper `WM_CLASS` values used by Wine/Proton/Bottles apps.
+fn is_generic_wine_class(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "steam_proton" | "wine" | "wine64" | "explorer.exe" | "winepreloader"
+    )
 }
 
 /// A thread-safe handle used to interrupt [`TrayHost::run`].

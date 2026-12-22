@@ -11,6 +11,12 @@ x11rb::atom_manager! {
         _XEMBED_INFO,
         _NET_WM_NAME,
         _NET_WM_ICON,
+        _NET_WM_PID,
+        _NET_WM_WINDOW_TYPE,
+        _NET_WM_WINDOW_TYPE_UTILITY,
+        _NET_WM_STATE,
+        _NET_WM_STATE_SKIP_TASKBAR,
+        _NET_WM_STATE_SKIP_PAGER,
         UTF8_STRING,
         // Private atom used to wake the blocking event loop for shutdown.
         _XEMBSNI_WAKEUP,
